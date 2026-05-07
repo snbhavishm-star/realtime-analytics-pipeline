@@ -1,0 +1,20 @@
+# docker/Dockerfile.spark
+FROM bitnami/spark:3.5.0
+
+USER root
+
+# Install Python dependencies
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+
+# Download JDBC drivers
+RUN mkdir -p /opt/spark/jars && \
+    curl -L https://jdbc.postgresql.org/download/postgresql-42.7.1.jar \
+         -o /opt/spark/jars/postgresql-42.7.1.jar && \
+    curl -L https://repo1.maven.org/maven2/com/microsoft/sqlserver/mssql-jdbc/12.4.2.jre11/mssql-jdbc-12.4.2.jre11.jar \
+         -o /opt/spark/jars/mssql-jdbc-12.4.2.jar
+
+WORKDIR /app
+COPY . /app
+
+USER 1001

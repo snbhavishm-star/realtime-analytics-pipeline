@@ -1,0 +1,331 @@
+version: "3.9"
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Real-Time Analytics Pipeline — Full Docker Compose
+# Services: Zookeeper, Kafka, Schema Registry, Kafka UI,
+#           Spark Master + Worker, PostgreSQL, MongoDB,
+#           Streamlit Dashboard, Pipeline Producers
+# ═══════════════════════════════════════════════════════════════════════════════
+
+x-kafka-env: &kafka-env
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+
+x-db-env: &db-env
+  POSTGRES_HOST:     postgresql
+  POSTGRES_DB:       pipeline_db
+  POSTGRES_USER:     admin
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pipeline_secret}
+  MONGO_URI:         mongodb://mongodb:27017/pipeline_db
+
+x-api-env: &api-env
+  OPENWEATHER_API_KEY:   ${OPENWEATHER_API_KEY:-demo}
+  ALPHA_VANTAGE_API_KEY: ${ALPHA_VANTAGE_API_KEY:-demo}
+  HERE_API_KEY:          ${HERE_API_KEY:-demo}
+  TWITTER_BEARER_TOKEN:  ${TWITTER_BEARER_TOKEN:-demo}
+
+x-azure-env: &azure-env
+  AZURE_SQL_JDBC_URL:              ${AZURE_SQL_JDBC_URL:-}
+  AZURE_SQL_USER:                  ${AZURE_SQL_USER:-}
+  AZURE_SQL_PASSWORD:              ${AZURE_SQL_PASSWORD:-}
+  AZURE_STORAGE_CONNECTION_STRING: ${AZURE_STORAGE_CONNECTION_STRING:-}
+
+networks:
+  pipeline-net:
+    driver: bridge
+
+volumes:
+  zookeeper-data:
+  kafka-data:
+  postgresql-data:
+  mongodb-data:
+  spark-checkpoint:
+
+# ──────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ─── Zookeeper ──────────────────────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    hostname: zookeeper
+    container_name: zookeeper
+    networks: [pipeline-net]
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME:   2000
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo ruok | nc localhost 2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Kafka Broker ───────────────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    hostname: kafka
+    container_name: kafka
+    depends_on:
+      zookeeper: { condition: service_healthy }
+    networks: [pipeline-net]
+    ports:
+      - "9092:9092"       # Internal
+      - "9094:9094"       # External (host)
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    environment:
+      KAFKA_BROKER_ID:                        1
+      KAFKA_ZOOKEEPER_CONNECT:                zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP:   INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS:             INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_INTER_BROKER_LISTENER_NAME:       INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_RETENTION_HOURS:              24
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE:        "true"
+      KAFKA_NUM_PARTITIONS:                   6
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  # ─── Schema Registry ────────────────────────────────────────────────────────
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.0
+    container_name: schema-registry
+    depends_on:
+      kafka: { condition: service_healthy }
+    networks: [pipeline-net]
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME:                    schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_LISTENERS:                    http://0.0.0.0:8081
+
+  # ─── Kafka UI (Provectus) ───────────────────────────────────────────────────
+  kafka-ui:
+    image: provectus/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    depends_on:
+      kafka: { condition: service_healthy }
+    networks: [pipeline-net]
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME:                  local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS:      kafka:9092
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY:        http://schema-registry:8081
+      KAFKA_CLUSTERS_0_METRICS_PORT:          9997
+
+  # ─── Kafka Topic Init ───────────────────────────────────────────────────────
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: kafka-init
+    depends_on:
+      kafka: { condition: service_healthy }
+    networks: [pipeline-net]
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        echo "Creating Kafka topics..."
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic realtime.weather.raw    --partitions 3  --replication-factor 1
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic realtime.stocks.raw     --partitions 6  --replication-factor 1
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic realtime.traffic.raw    --partitions 4  --replication-factor 1
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic realtime.social.raw     --partitions 8  --replication-factor 1
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic realtime.iot.raw        --partitions 12 --replication-factor 1
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic realtime.alerts         --partitions 2  --replication-factor 1
+        echo "Topics created ✓"
+        kafka-topics --bootstrap-server kafka:9092 --list
+    restart: "no"
+
+  # ─── PostgreSQL ─────────────────────────────────────────────────────────────
+  postgresql:
+    image: postgres:16-alpine
+    container_name: postgresql
+    networks: [pipeline-net]
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgresql-data:/var/lib/postgresql/data
+      - ./storage/postgresql/init.sql:/docker-entrypoint-initdb.d/init.sql
+    environment:
+      POSTGRES_DB:       pipeline_db
+      POSTGRES_USER:     admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pipeline_secret}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d pipeline_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── MongoDB ────────────────────────────────────────────────────────────────
+  mongodb:
+    image: mongo:7.0
+    container_name: mongodb
+    networks: [pipeline-net]
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb-data:/data/db
+      - ./storage/mongodb/setup.js:/docker-entrypoint-initdb.d/setup.js
+    environment:
+      MONGO_INITDB_DATABASE: pipeline_db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Spark Master ───────────────────────────────────────────────────────────
+  spark-master:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.spark
+    container_name: spark-master
+    hostname: spark-master
+    networks: [pipeline-net]
+    ports:
+      - "9090:8080"    # Spark Master UI
+      - "7077:7077"    # Spark Master port
+    environment:
+      SPARK_MODE:             master
+      SPARK_RPC_AUTHENTICATION_ENABLED: no
+      SPARK_RPC_ENCRYPTION_ENABLED:     no
+      <<: [*kafka-env, *db-env, *api-env, *azure-env]
+    volumes:
+      - spark-checkpoint:/tmp/spark-checkpoints
+      - .:/app
+
+  # ─── Spark Worker ───────────────────────────────────────────────────────────
+  spark-worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.spark
+    container_name: spark-worker
+    hostname: spark-worker
+    networks: [pipeline-net]
+    depends_on: [spark-master]
+    ports:
+      - "9091:8081"    # Worker UI
+    environment:
+      SPARK_MODE:            worker
+      SPARK_MASTER_URL:      spark://spark-master:7077
+      SPARK_WORKER_MEMORY:   2G
+      SPARK_WORKER_CORES:    2
+      <<: [*kafka-env, *db-env, *api-env, *azure-env]
+    volumes:
+      - spark-checkpoint:/tmp/spark-checkpoints
+      - .:/app
+
+  # ─── Spark Submit (master job) ──────────────────────────────────────────────
+  spark-job:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.spark
+    container_name: spark-job
+    networks: [pipeline-net]
+    depends_on:
+      kafka:      { condition: service_healthy }
+      postgresql: { condition: service_healthy }
+      mongodb:    { condition: service_healthy }
+      spark-master: { condition: service_started }
+    command: >
+      spark-submit
+        --master spark://spark-master:7077
+        --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0,org.postgresql:postgresql:42.7.1,org.mongodb.spark:mongo-spark-connector_2.12:10.3.0
+        --conf spark.sql.streaming.checkpointLocation=/tmp/spark-checkpoints
+        /app/spark/jobs/master_stream_job.py
+    environment:
+      <<: [*kafka-env, *db-env, *api-env, *azure-env]
+    volumes:
+      - spark-checkpoint:/tmp/spark-checkpoints
+      - .:/app
+    restart: on-failure
+
+  # ─── Producers ──────────────────────────────────────────────────────────────
+  producer-weather:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.producer
+    container_name: producer-weather
+    networks: [pipeline-net]
+    depends_on:
+      kafka: { condition: service_healthy }
+    command: python -m kafka.producers.weather_producer
+    environment:
+      <<: [*kafka-env, *api-env]
+    restart: always
+
+  producer-stocks:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.producer
+    container_name: producer-stocks
+    networks: [pipeline-net]
+    depends_on:
+      kafka: { condition: service_healthy }
+    command: python -m kafka.producers.stock_producer
+    environment:
+      <<: [*kafka-env, *api-env]
+    restart: always
+
+  producer-traffic:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.producer
+    container_name: producer-traffic
+    networks: [pipeline-net]
+    depends_on:
+      kafka: { condition: service_healthy }
+    command: python -m kafka.producers.traffic_producer
+    environment:
+      <<: [*kafka-env, *api-env]
+    restart: always
+
+  producer-social:
+    build:
+      context: .
+      dockerfile: docker/Cfg.producer
+    container_name: producer-social
+    networks: [pipeline-net]
+    depends_on:
+      kafka: { condition: service_healthy }
+    command: python -m kafka.producers.social_media_producer
+    environment:
+      <<: [*kafka-env, *api-env]
+    restart: always
+
+  producer-iot:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.producer
+    container_name: producer-iot
+    networks: [pipeline-net]
+    depends_on:
+      kafka: { condition: service_healthy }
+    command: python -m kafka.producers.iot_producer
+    environment:
+      <<: *kafka-env
+    restart: always
+
+  # ─── Streamlit Dashboard ────────────────────────────────────────────────────
+  dashboard:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.dashboard
+    container_name: dashboard
+    networks: [pipeline-net]
+    ports:
+      - "8501:8501"
+    depends_on:
+      postgresql: { condition: service_healthy }
+      mongodb:    { condition: service_healthy }
+    environment:
+      <<: [*db-env]
+    volumes:
+      - ./dashboard/streamlit:/app/dashboard/streamlit
+    command: streamlit run /app/dashboard/streamlit/app.py --server.port=8501 --server.address=0.0.0.0
+    restart: always

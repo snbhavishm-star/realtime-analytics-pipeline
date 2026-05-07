@@ -1,0 +1,27 @@
+# requirements.txt
+
+# Kafka
+confluent-kafka==2.4.0
+
+# Spark (for local dev — provided by cluster in Docker)
+pyspark==3.5.0
+
+# Data sources
+yfinance==0.2.40
+requests==2.31.0
+tweepy==4.14.0
+
+# Storage clients
+psycopg2-binary==2.9.9
+pymongo==4.7.2
+pyodbc==5.1.0          # Azure SQL (Windows) — use for local dev
+
+# Dashboard
+streamlit==1.35.0
+plotly==5.22.0
+pandas==2.2.2
+numpy==1.26.4
+
+# Utilities
+python-dotenv==1.0.1
+pydantic==2.7.1

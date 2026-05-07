@@ -1,0 +1,26 @@
+#python
+__pycache__/
+*.pyc
+*.pyo
+.eggs/
+*.egg-info/
+venv/
+.venv/
+
+# Environment — NEVER commit this
+.env
+
+# Spark checkpoints
+/tmp/spark-checkpoints/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker volumes
+postgresql-data/
+mongodb-data/
